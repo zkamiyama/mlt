@@ -310,7 +310,7 @@ static int filter_get_image(mlt_frame frame,
                                   plugin_wants_rgba,
                                   plugin_wants_rgb);
 
-    const int error = mlt_frame_get_image(frame, image, format, width, height, 1);
+    int error = mlt_frame_get_image(frame, image, format, width, height, 1);
     if (error)
         return error;
 
