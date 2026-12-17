@@ -236,15 +236,34 @@ static OfxStatus clipGetPropertySet(OfxImageClipHandle clip, OfxPropertySetHandl
     return kOfxStatOK;
 }
 
+typedef struct {
+    double now;
+    mltofx_times times;
+    mlt_properties images[32];
+} render_samples;
+
 static OfxStatus clipGetImage(OfxImageClipHandle clip,
                               OfxTime time,
                               const OfxRectD *region,
                               OfxPropertySetHandle *imageHandle)
 {
-    (void) time;
-    (void) region;
-    if (!clip)
+    if (!clip || !imageHandle)
         return kOfxStatErrBadHandle;
+    *imageHandle = NULL;
+    if (!isfinite(time) || (region && !(region->x1 < region->x2 && region->y1 < region->y2)))
+        return kOfxStatFailed;
+    // Full images cover the requested intersection. Never alias a missing
+    // temporal sample to the current frame during a filter render.
+    render_samples *samples = mlt_properties_get_data((mlt_properties) clip, "_samples", NULL);
+    if (samples && time != samples->now) {
+        for (int i = 0; i < samples->times.count; ++i) {
+            if (samples->times.values[i] == time && samples->images[i]) {
+                *imageHandle = (OfxPropertySetHandle) samples->images[i];
+                return kOfxStatOK;
+            }
+        }
+        return kOfxStatFailed;
+    }
     *imageHandle = (OfxPropertySetHandle) mlt_properties_get_properties((mlt_properties) clip,
                                                                         "props");
     return kOfxStatOK;
@@ -2386,8 +2405,8 @@ void mltofx_init_host_properties(OfxPropertySetHandle host_properties)
     propSetInt(host_properties, kOfxImageEffectPropSupportsMultipleClipDepths, 0, 0);
     propSetInt(host_properties, kOfxImageEffectPropSupportsMultipleClipPARs, 0, 0);
     propSetInt(host_properties, kOfxImageEffectPropSupportsMultiResolution, 0, 0);
-    propSetInt(host_properties, kOfxImageEffectPropSupportsTiles, 0, 0);
-    propSetInt(host_properties, kOfxImageEffectPropTemporalClipAccess, 0, 0);
+    propSetInt(host_properties, kOfxImageEffectPropSupportsTiles, 0, 1);
+    propSetInt(host_properties, kOfxImageEffectPropTemporalClipAccess, 0, getenv("MLT_OFX_TEMPORAL") && !strcmp(getenv("MLT_OFX_TEMPORAL"), "1"));
     propSetInt(host_properties, kOfxImageEffectPropSetableFrameRate, 0, 0);
     propSetInt(host_properties, kOfxImageEffectPropSetableFielding, 0, 0);
     propSetInt(host_properties, kOfxImageEffectInstancePropSequentialRender, 0, 0);
@@ -2536,27 +2555,11 @@ int mltofx_allows_frame_threading(mlt_properties image_effect)
     return strcmp(thread_safety, kOfxImageEffectRenderUnsafe) != 0;
 }
 
-void mltofx_set_source_clip_data(OfxPlugin *plugin,
-                                 mlt_properties image_effect,
-                                 uint8_t *image,
-                                 int width,
-                                 int height,
-                                 mlt_image_format format,
-                                 double pixel_aspect_ratio,
-                                 const char *ofx_depth,
-                                 int top_left_origin)
+static void source_properties(OfxPlugin *plugin, mlt_properties clip_prop, uint8_t *image,
+                              int width, int height, mlt_image_format format,
+                              double pixel_aspect_ratio, const char *ofx_depth,
+                              int top_left_origin, double render_scale_x, double render_scale_y)
 {
-    mlt_properties clip;
-    mlt_properties clip_prop;
-    double render_scale_x = 1.0;
-    double render_scale_y = 1.0;
-    mltofx_get_render_scale(image_effect, &render_scale_x, &render_scale_y);
-
-    clipGetHandle((OfxImageEffectHandle) image_effect,
-                  "Source",
-                  (OfxImageClipHandle *) &clip,
-                  (OfxPropertySetHandle *) &clip_prop);
-
     int depth_byte_size = 4;
     const char *depth_format = kOfxBitDepthByte;
     const char *prop_component = kOfxImageComponentRGBA;
@@ -2686,6 +2689,31 @@ void mltofx_set_source_clip_data(OfxPlugin *plugin,
 
     propSetInt((OfxPropertySetHandle) clip_prop, kOfxImageClipPropConnected, 0, 1);
 
+}
+
+void mltofx_set_source_clip_data(OfxPlugin *plugin,
+                                 mlt_properties image_effect,
+                                 uint8_t *image,
+                                 int width,
+                                 int height,
+                                 mlt_image_format format,
+                                 double pixel_aspect_ratio,
+                                 const char *ofx_depth,
+                                 int top_left_origin)
+{
+    mlt_properties clip;
+    mlt_properties clip_prop;
+    double render_scale_x = 1.0;
+    double render_scale_y = 1.0;
+    mltofx_get_render_scale(image_effect, &render_scale_x, &render_scale_y);
+
+    clipGetHandle((OfxImageEffectHandle) image_effect,
+                  "Source",
+                  (OfxImageClipHandle *) &clip,
+                  (OfxPropertySetHandle *) &clip_prop);
+
+    source_properties(plugin, clip_prop, image, width, height, format, pixel_aspect_ratio,
+                      ofx_depth, top_left_origin, render_scale_x, render_scale_y);
     mltofx_set_mask_clip_disconnected(image_effect);
 
     // Preserve plugin-selected clip preferences across clip data refreshes.
@@ -3860,7 +3888,7 @@ void mltofx_begin_sequence_render(OfxPlugin *plugin, mlt_properties image_effect
     propSetInt((OfxPropertySetHandle) begin_sequence_props,
                kOfxImageEffectPropSequentialRenderStatus,
                0,
-               1);
+               0);
 
     propSetInt((OfxPropertySetHandle) begin_sequence_props,
                kOfxImageEffectPropInteractiveRenderStatus,
@@ -3909,7 +3937,7 @@ void mltofx_end_sequence_render(OfxPlugin *plugin, mlt_properties image_effect, 
     propSetInt((OfxPropertySetHandle) end_sequence_props,
                kOfxImageEffectPropSequentialRenderStatus,
                0,
-               1);
+               0);
 
     propSetInt((OfxPropertySetHandle) end_sequence_props,
                kOfxImageEffectPropInteractiveRenderStatus,
@@ -3925,8 +3953,8 @@ void mltofx_end_sequence_render(OfxPlugin *plugin, mlt_properties image_effect, 
     mltofx_log_status_code(status_code, kOfxImageEffectActionEndSequenceRender);
 }
 
-void mltofx_action_render(
-    OfxPlugin *plugin, mlt_properties image_effect, double ofx_time, int width, int height)
+static int render_window(OfxPlugin *plugin, mlt_properties image_effect, double ofx_time,
+                         int width, int height, int y)
 {
     mlt_properties render_in_args = mlt_properties_get_properties(image_effect, "render_in_args");
     double render_scale_x = 1.0;
@@ -3940,7 +3968,7 @@ void mltofx_action_render(
                   kOfxImageFieldBoth);
 
     propSetInt((OfxPropertySetHandle) render_in_args, kOfxImageEffectPropRenderWindow, 0, 0);
-    propSetInt((OfxPropertySetHandle) render_in_args, kOfxImageEffectPropRenderWindow, 1, 0);
+    propSetInt((OfxPropertySetHandle) render_in_args, kOfxImageEffectPropRenderWindow, 1, y);
     propSetInt((OfxPropertySetHandle) render_in_args, kOfxImageEffectPropRenderWindow, 2, width);
     propSetInt((OfxPropertySetHandle) render_in_args, kOfxImageEffectPropRenderWindow, 3, height);
 
@@ -3956,7 +3984,7 @@ void mltofx_action_render(
     propSetInt((OfxPropertySetHandle) render_in_args,
                kOfxImageEffectPropSequentialRenderStatus,
                0,
-               1);
+               0);
 
     propSetInt((OfxPropertySetHandle) render_in_args,
                kOfxImageEffectPropInteractiveRenderStatus,
@@ -3978,6 +4006,7 @@ void mltofx_action_render(
                                               NULL);
 
     mltofx_log_status_code(status_code, kOfxImageEffectActionRender);
+    return status_code != kOfxStatOK;
 }
 
 mltofx_depths_mask mltofx_plugin_supported_depths(mlt_properties image_effect)
@@ -4047,4 +4076,125 @@ mltofx_components_mask mltofx_plugin_supported_components(mlt_properties image_e
     }
 
     return mask;
+}
+
+void mltofx_action_render(
+    OfxPlugin *plugin, mlt_properties image_effect, double ofx_time, int width, int height)
+{
+    render_window(plugin, image_effect, ofx_time, width, height, 0);
+}
+
+static int supports(mlt_properties descriptor, const char *key)
+{
+    int value = 0;
+    OfxPropertySetHandle p = (OfxPropertySetHandle) mlt_properties_get_properties(descriptor, "props");
+    return propGetInt(p, key, 0, &value) == kOfxStatOK && value == 1;
+}
+
+// Each query owns fresh properties. A shorter range list or ReplyDefault
+// must not inherit any property from the preceding frame or strip.
+static int query_source(OfxPlugin *plugin, mlt_properties effect, double now, double sx,
+                        double sy, double *roi, mltofx_times *times)
+{
+    mlt_properties in = mlt_properties_new(), out = mlt_properties_new();
+    int ok = 0;
+    if (!in || !out)
+        goto done;
+    OfxPropertySetHandle a = (OfxPropertySetHandle) in, b = (OfxPropertySetHandle) out;
+    const char *key = roi ? "OfxImageClipPropRoI_Source" : "OfxImageClipPropFrameRange_Source";
+    double range[64] = {now, now};
+    propSetDouble(a, kOfxPropTime, 0, now);
+    if (roi) {
+        propSetDouble(a, kOfxImageEffectPropRenderScale, 0, sx);
+        propSetDouble(a, kOfxImageEffectPropRenderScale, 1, sy);
+        propSetDoubleN(a, kOfxImageEffectPropRegionOfInterest, 4, roi);
+    }
+    propSetDoubleN(b, key, roi ? 4 : 2, roi ? roi : range);
+    OfxStatus status = plugin->mainEntry(roi ? kOfxImageEffectActionGetRegionsOfInterest
+                                             : kOfxImageEffectActionGetFramesNeeded,
+                                         (OfxImageEffectHandle) effect, a, b);
+    if (status == kOfxStatReplyDefault) {
+        ok = 1;
+    } else if (status == kOfxStatOK) {
+        int n = 0;
+        propGetDimension(b, key, &n);
+        if (roi) {
+            ok = n == 4 && !propGetDoubleN(b, key, 4, roi)
+                 && isfinite(roi[0]) && isfinite(roi[1]) && isfinite(roi[2]) && isfinite(roi[3])
+                 && roi[0] <= roi[2] && roi[1] <= roi[3];
+        } else {
+            ok = n >= 0 && n <= 64 && !propGetDoubleN(b, key, n, range)
+                 && mltofx_expand(times, now, range, n);
+        }
+    }
+done:
+    if (in)
+        mlt_properties_close(in);
+    if (out)
+        mlt_properties_close(out);
+    return ok;
+}
+
+int mltofx_render_filter(OfxPlugin *plugin, mlt_properties effect, double now, int w, int h,
+                         double par, mlt_image_format format, const char *depth, int top_left,
+                         mltofx_request *request)
+{
+    mlt_properties clips = mlt_properties_get_properties(effect, "clips");
+    mlt_properties src = mlt_properties_get_properties(clips, "Source");
+    mlt_properties dst = mlt_properties_get_properties(clips, "Output");
+    if (!src || !dst || w <= 0 || h <= 0)
+        return 1;
+    double sx = 1, sy = 1;
+    mltofx_get_render_scale(effect, &sx, &sy);
+    render_samples input = {.now = now}, output = {.now = now};
+    int rows = request && supports(effect, kOfxImageEffectPropSupportsTiles)
+                       && supports(src, kOfxImageEffectPropSupportsTiles)
+                       && supports(dst, kOfxImageEffectPropSupportsTiles)
+                   ? request->tile_rows : 0;
+    if ((supports(effect, kOfxImageEffectPropTemporalClipAccess)
+         || supports(src, kOfxImageEffectPropTemporalClipAccess))
+        && !query_source(plugin, effect, now, sx, sy, NULL, &input.times))
+        return 1;
+    const char *pixel = depth ? depth : format == mlt_image_rgba64 ? kOfxBitDepthShort
+                                                                    : kOfxBitDepthByte;
+    int rgb = format == mlt_image_rgb && !depth;
+    size_t bpp = rgb ? 3 : !strcmp(pixel, kOfxBitDepthByte) ? 4
+                             : !strcmp(pixel, kOfxBitDepthFloat) ? 16 : 8;
+    if ((size_t) w > SIZE_MAX / bpp / h)
+        return 1;
+    int error = 0;
+    mlt_properties_set_data(src, "_samples", &input, 0, NULL, NULL);
+    mlt_properties_set_data(dst, "_samples", &output, 0, NULL, NULL);
+    for (int y = 0; y < h && !error;) {
+        double roi[4];
+        int end = mltofx_window(w, h, y, rows, par, sx, sy, roi);
+        if (!end || !query_source(plugin, effect, now, sx, sy, roi, NULL)) {
+            error = 1;
+            break;
+        }
+        for (int i = 0; i < input.times.count; ++i) {
+            size_t bytes = 0;
+            uint8_t *data = request && request->fetch
+                ? request->fetch(request->opaque, input.times.values[i], roi, w, h,
+                                 rgb ? kOfxImageComponentRGB : kOfxImageComponentRGBA, pixel, &bytes)
+                : NULL;
+            if (!data || bytes < bpp * w * h || !(input.images[i] = mlt_properties_new())) {
+                error = 1;
+                break;
+            }
+            source_properties(plugin, input.images[i], data, w, h, format, par, depth,
+                              top_left, sx, sy);
+        }
+        if (!error)
+            error = render_window(plugin, effect, now, w, end, y);
+        for (int i = 0; i < input.times.count; ++i) {
+            if (input.images[i])
+                mlt_properties_close(input.images[i]);
+            input.images[i] = NULL;
+        }
+        y = end;
+    }
+    mlt_properties_set_data(src, "_samples", NULL, 0, NULL, NULL);
+    mlt_properties_set_data(dst, "_samples", NULL, 0, NULL, NULL);
+    return error;
 }

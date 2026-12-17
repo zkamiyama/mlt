@@ -424,7 +424,7 @@ static int filter_get_image(mlt_frame frame,
     // GetClipPreferences -> GetRegionOfDefinition -> GetRegionsOfInterest -> BeginSequenceRender
     mltofx_get_clip_preferences(plugin, image_effect);
     mltofx_get_region_of_definition(plugin, image_effect, ofx_time);
-    mltofx_get_regions_of_interest(plugin, image_effect, ofx_time, (double) *width, (double) *height);
+
     mltofx_begin_sequence_render(plugin, image_effect, ofx_time);
 
     // Point clips at the actual render buffers before calling Render.
@@ -447,7 +447,10 @@ static int filter_get_image(mlt_frame frame,
                                 ofx_depth,
                                 top_left_origin);
 
-    mltofx_action_render(plugin, image_effect, ofx_time, *width, *height);
+    mltofx_request *request = mlt_properties_get_data(
+        MLT_FRAME_PROPERTIES(frame), "mlt.openfx.request.v1", NULL);
+    error = mltofx_render_filter(plugin, image_effect, ofx_time, *width, *height,
+                                 pixel_aspect_ratio, *format, ofx_depth, top_left_origin, request);
     mltofx_end_sequence_render(plugin, image_effect, ofx_time);
 
     if (lock_service)
@@ -460,11 +463,13 @@ static int filter_get_image(mlt_frame frame,
 
     // Convert output back to rgba64 in-place — outside the lock, per-frame only.
     if (use_half) {
-        mltofx_half_to_rgba64(half_out, (uint16_t *) *image, *width * *height);
+        if (!error)
+            mltofx_half_to_rgba64(half_out, (uint16_t *) *image, *width * *height);
         free(half_src);
         free(half_out);
     } else if (use_float) {
-        mltofx_float_to_rgba64(float_out, (uint16_t *) *image, *width * *height);
+        if (!error)
+            mltofx_float_to_rgba64(float_out, (uint16_t *) *image, *width * *height);
         free(float_src);
         free(float_out);
     } else {
