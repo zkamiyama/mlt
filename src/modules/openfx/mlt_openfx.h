@@ -141,7 +141,7 @@ void mltofx_end_sequence_render(OfxPlugin *plugin, mlt_properties image_effect, 
 
 #include "mlt_openfx_requests.h"
 int mltofx_render_filter(OfxPlugin *, mlt_properties, double, int, int, double,
-                         mlt_image_format, const char *, int, mltofx_request *);
+                         mlt_image_format, const char *, int, mltofx_request *, int);
 void mltofx_action_render(
     OfxPlugin *plugin, mlt_properties image_effect, double ofx_time, int width, int height);
 

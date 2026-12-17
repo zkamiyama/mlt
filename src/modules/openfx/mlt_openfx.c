@@ -4137,7 +4137,7 @@ done:
 
 int mltofx_render_filter(OfxPlugin *plugin, mlt_properties effect, double now, int w, int h,
                          double par, mlt_image_format format, const char *depth, int top_left,
-                         mltofx_request *request)
+                         mltofx_request *request, int cropped)
 {
     mlt_properties clips = mlt_properties_get_properties(effect, "clips");
     mlt_properties src = mlt_properties_get_properties(clips, "Source");
@@ -4172,18 +4172,39 @@ int mltofx_render_filter(OfxPlugin *plugin, mlt_properties effect, double now, i
             error = 1;
             break;
         }
+        // V2 requests packed, top-down pixels covering the outward-rounded
+        // intersection in OFX pixel coordinates. V1 retains full-image storage.
+        int x0 = 0, y0 = 0, x1 = w, y1 = h;
+        if (cropped && rows > 0) {
+            x0 = (int) fmin(w, fmax(0, floor(roi[0] * sx / par)));
+            y0 = (int) fmin(h, fmax(0, floor(roi[1] * sy)));
+            x1 = (int) fmin(w, fmax(0, ceil(roi[2] * sx / par)));
+            y1 = (int) fmin(h, fmax(0, ceil(roi[3] * sy)));
+            if (x1 <= x0 || y1 <= y0) {
+                x0 = y0 = 0;
+                x1 = w;
+                y1 = h;
+            }
+        }
+        double bounds[4] = {x0, y0, x1, y1};
+        int tw = x1 - x0, th = y1 - y0;
         for (int i = 0; i < input.times.count; ++i) {
             size_t bytes = 0;
             uint8_t *data = request && request->fetch
-                ? request->fetch(request->opaque, input.times.values[i], roi, w, h,
+                ? request->fetch(request->opaque, input.times.values[i], cropped ? bounds : roi, w, h,
                                  rgb ? kOfxImageComponentRGB : kOfxImageComponentRGBA, pixel, &bytes)
                 : NULL;
-            if (!data || bytes < bpp * w * h || !(input.images[i] = mlt_properties_new())) {
+            if (!data || bytes < bpp * tw * th || !(input.images[i] = mlt_properties_new())) {
                 error = 1;
                 break;
             }
-            source_properties(plugin, input.images[i], data, w, h, format, par, depth,
+            source_properties(plugin, input.images[i], data, tw, th, format, par, depth,
                               top_left, sx, sy);
+            OfxPropertySetHandle image = (OfxPropertySetHandle) input.images[i];
+            int rect[4] = {x0, y0, x1, y1};
+            propSetIntN(image, kOfxImagePropBounds, 4, rect);
+            propSetInt(image, kOfxImagePropRegionOfDefinition, 2, w);
+            propSetInt(image, kOfxImagePropRegionOfDefinition, 3, h);
         }
         if (!error)
             error = render_window(plugin, effect, now, w, end, y);

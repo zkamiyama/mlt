@@ -448,9 +448,12 @@ static int filter_get_image(mlt_frame frame,
                                 top_left_origin);
 
     mltofx_request *request = mlt_properties_get_data(
-        MLT_FRAME_PROPERTIES(frame), "mlt.openfx.request.v1", NULL);
+        MLT_FRAME_PROPERTIES(frame), "mlt.openfx.request.v2", NULL);
+    int cropped = request != NULL;
+    if (!request)
+        request = mlt_properties_get_data(MLT_FRAME_PROPERTIES(frame), "mlt.openfx.request.v1", NULL);
     error = mltofx_render_filter(plugin, image_effect, ofx_time, *width, *height,
-                                 pixel_aspect_ratio, *format, ofx_depth, top_left_origin, request);
+                                 pixel_aspect_ratio, *format, ofx_depth, top_left_origin, request, cropped);
     mltofx_end_sequence_render(plugin, image_effect, ofx_time);
 
     if (lock_service)
